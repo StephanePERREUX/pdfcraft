@@ -3,9 +3,9 @@
 //! downloaded. The whole module is compiled out for wasm32, where nothing may spawn.
 //!
 //! Security posture (hard rules): the program path comes from the PATH, a user-configured
-//! location or (on Windows) Tesseract's install folder under the program folders, which only
-//! administrators can write to, never from document data; the language code is allow-listed before it reaches a
-//! process; the page image goes to a private temp file (a fresh 0700 directory holding a 0600
+//! location or (on Windows) Tesseract's install folder under the program folders that the
+//! environment names, never from document data; the language code is allow-listed before it
+//! reaches a process; the page image goes to a private temp file (a fresh 0700 directory holding a 0600
 //! file on Unix) that is deleted afterwards; the run has a timeout and an output size cap; and
 //! every failure comes back through [`OcrError`] with its cause named.
 
@@ -149,18 +149,27 @@ fn locate(configured: Option<std::ffi::OsString>, search: impl FnOnce() -> Optio
 /// looked in too ([`install_dirs`]): the usual Windows build (UB Mannheim) adds itself to no
 /// PATH, so a plain install went unseen and the Tesseract engine stayed unavailable.
 pub fn path_search() -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|path| path_search_in(std::env::split_paths(&path))).or_else(|| path_search_in(install_dirs().into_iter()))
+    path_search_from(|name| std::env::var_os(name), cfg!(windows))
 }
 
-/// The folders a Windows Tesseract install goes in (none elsewhere): see [`install_dirs_from`].
-fn install_dirs() -> Vec<PathBuf> {
-    if cfg!(windows) { install_dirs_from(|var| std::env::var_os(var)) } else { Vec::new() }
+/// [`path_search`] over the environment `var` reads, on Windows or not (so tests can pass both).
+fn path_search_from(var: impl Fn(&str) -> Option<std::ffi::OsString>, windows: bool) -> Option<PathBuf> {
+    var("PATH")
+        .and_then(|path| path_search_in(std::env::split_paths(&path)))
+        .or_else(|| if windows { path_search_in(install_dirs_from(&var).into_iter()) } else { None })
+}
+
+/// The program [`TesseractCli::find`] runs, from the environment `var` reads:
+/// `PDFCRAFT_TESSERACT` when set (see [`locate`]), else [`path_search_from`].
+fn resolve(var: impl Fn(&str) -> Option<std::ffi::OsString>, windows: bool) -> Option<PathBuf> {
+    locate(var("PDFCRAFT_TESSERACT"), || path_search_from(&var, windows))
 }
 
 /// `Tesseract-OCR` under the program folders (`ProgramW6432`, `ProgramFiles`,
-/// `ProgramFiles(x86)`), where an install for every user goes, in that order. Only these: their
-/// default access lets administrators alone write there, so a program found there is one an
-/// administrator installed. A per-user install (under `LOCALAPPDATA`) is left out on purpose, as
+/// `ProgramFiles(x86)`), where an install for every user goes, in that order. By default only
+/// administrators can write to the Windows program folders, but this trusts the environment: the
+/// folders are whatever those variables name, and their access rights are not checked (the PATH
+/// is trusted the same way). A per-user install (under `LOCALAPPDATA`) is left out on purpose, as
 /// any process of that user could put a `tesseract.exe` there for a PdfCraft run with more rights
 /// to start; it goes on the PATH or in `PDFCRAFT_TESSERACT`. Each base comes from the environment
 /// variable `var` reads; an unset or relative one is skipped, as a relative PATH entry is.
@@ -381,7 +390,7 @@ impl TesseractCli {
     /// A `PDFCRAFT_TESSERACT` that is set but invalid fails closed: it is never replaced by
     /// the PATH search.
     pub fn find() -> Option<TesseractCli> {
-        TesseractCli::at(locate(std::env::var_os("PDFCRAFT_TESSERACT"), path_search)?)
+        TesseractCli::at(resolve(|name| std::env::var_os(name), cfg!(windows))?)
     }
 
     /// Run `tesseract --list-langs` and parse it; also decides [`TesseractCli::available`].
@@ -1200,6 +1209,50 @@ $n = [PdfCraftOcrProbe.Console]::GetConsoleProcessList($ids, 256)
         assert_eq!(path_search_in(install_dirs_from(vars).into_iter()), None);
         let exe = place(&x86.join("Tesseract-OCR"));
         assert_eq!(path_search_in(install_dirs_from(vars).into_iter()), Some(exe));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The whole search [`TesseractCli::find`] makes, over a made-up environment and empty
+    /// stand-in files (nothing is run): the PATH wins over the install folder, which is the
+    /// fallback when the PATH is unset or holds none, on Windows only; an invalid
+    /// `PDFCRAFT_TESSERACT` finds nothing, whatever else is installed.
+    #[test]
+    fn resolve_takes_the_setting_then_the_path_then_the_windows_install_folder() {
+        let base = std::env::temp_dir().join(format!("pdfcraft-tess-resolve-{}", std::process::id()));
+        let place = |dir: PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join(program_file_names()[0]);
+            std::fs::write(&exe, b"").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            exe
+        };
+        let on_path = place(base.join("on-path"));
+        let installed = place(base.join("pf").join("Tesseract-OCR"));
+        let env = |setting: Option<PathBuf>, path: Option<PathBuf>| {
+            let base = base.clone();
+            move |name: &str| -> Option<std::ffi::OsString> {
+                match name {
+                    "PDFCRAFT_TESSERACT" => setting.clone().map(PathBuf::into_os_string),
+                    "PATH" => path.as_ref().map(|dir| std::env::join_paths([dir]).unwrap()),
+                    "ProgramFiles" => Some(base.join("pf").into_os_string()),
+                    _ => None,
+                }
+            }
+        };
+        let path = Some(base.join("on-path"));
+        let empty = Some(base.join("no-program-here"));
+
+        assert_eq!(resolve(env(None, path.clone()), true), Some(on_path.clone()), "the PATH wins");
+        assert_eq!(resolve(env(None, None), true), Some(installed.clone()), "no PATH");
+        assert_eq!(resolve(env(None, empty), true), Some(installed.clone()), "none on the PATH");
+        assert_eq!(resolve(env(None, path.clone()), false), Some(on_path), "elsewhere, the PATH");
+        assert_eq!(resolve(env(None, None), false), None, "no install folder outside Windows");
+        assert_eq!(resolve(env(Some(installed.clone()), path.clone()), true), Some(installed), "a valid setting decides");
+        assert_eq!(resolve(env(Some(base.join("missing")), path), true), None, "an invalid setting is not replaced");
         let _ = std::fs::remove_dir_all(&base);
     }
 

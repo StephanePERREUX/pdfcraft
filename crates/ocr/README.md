@@ -27,8 +27,9 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   process: never linked, bundled or downloaded. Implementations are shared across threads
   (`Send + Sync`); nothing spawns on wasm32.
 - **The tesseract process is fenced in.** The program comes from a user-configured location,
-  the PATH or, on Windows, its `Tesseract-OCR` install folder under the program folders (which
-  only administrators can write to), never from document data (the engine validates a
+  the PATH or, on Windows, its `Tesseract-OCR` install folder under the program folders (by
+  default only administrators can write there; the folders are taken from the environment and
+  their access rights are not checked), never from document data (the engine validates a
   configured path as an absolute path to an existing executable file before it is used). The
   language code is allow-listed
   (`tesseract::language_code`, 12 codes) before anything reaches a process; the page image
